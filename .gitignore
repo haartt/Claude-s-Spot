@@ -3,10 +3,12 @@
 Claude's spot.app/
 .DS_Store
 .claude/settings.local.json
-HANDOFF*
+/HANDOFF*.md
 CLAUDE.md
 backup/
-.claude/
+# only the shipped skills from .claude/
+.claude/*
+!.claude/skills/
 # personal: stays on this Mac
 claude-permissions.md
 # built apps: ship them as release assets, not source
