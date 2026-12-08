@@ -89,6 +89,26 @@ enum Item: Hashable { case file(URL), pane(Pane), skills(String), library(LibSco
         return ["Personal", "Synced from claude.ai"].filter(all.contains) + all.subtracting(["Personal", "Synced from claude.ai"]).sorted()
     }
 
+    // MARK: export & import
+    var transferNote: String?
+
+    func exportBundle(to u: URL) {
+        run { transferNote = "Exported " + (try Core.exportBundle(to: u)).joined(separator: ", ") + " → " + Core.tilde(u) }
+    }
+
+    func exportMemories(to u: URL) {
+        run { transferNote = "Exported \(try Core.exportMemories(to: u)) memory files → " + Core.tilde(u) }
+    }
+
+    func exportHandoffs(to u: URL) {
+        run { transferNote = "Exported \(try Core.exportHandoffs(to: u)) handoff files → " + Core.tilde(u) }
+    }
+
+    func importBundle(from u: URL) {
+        run { transferNote = "Imported " + (try Core.importBundle(from: u)).joined(separator: ", ") }
+        reload()
+    }
+
     // MARK: memories
     /// Explicit open/closed state for a sidebar group. Kept here (not inside DisclosureGroup)
     /// so it survives list reloads and never mixes up two projects.

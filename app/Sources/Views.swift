@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct ClaudesSpotApp: App {
@@ -229,10 +231,53 @@ struct GeneralPane: View {
             } footer: {
                 Text("Every change is backed up (last \(Core.keepBackups) kept).").foregroundStyle(.secondary)
             }
+            Section {
+                LabeledContent("Settings, CLAUDE.md, skills, agents, commands") {
+                    HStack {
+                        Button("Export…") { save("Claude settings") { store.exportBundle(to: $0) } }
+                        Button("Import…", action: pickImport)
+                    }
+                }
+                LabeledContent("All memories") {
+                    Button("Export…") { save("Claude memories") { store.exportMemories(to: $0) } }
+                }
+                LabeledContent("All handoffs") {
+                    Button("Export…") { save("Claude handoffs") { store.exportHandoffs(to: $0) } }
+                }
+                if let n = store.transferNote { Text(n).foregroundStyle(.secondary) }
+            } header: {
+                Text("Export & Import")
+            } footer: {
+                Text("Each export is one .zip. Memories and handoffs: one folder per project (handoff backups in its backup/ folder). "
+                     + "Settings import replaces same-name files (old ones go to Trash), keeps the rest. Chats and login are never exported.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .confirmationDialog("Import \(importURL?.lastPathComponent ?? "")?", isPresented: $confirmImport, presenting: importURL) { u in
+            Button("Import") { store.importBundle(from: u) }
+        } message: { _ in
+            Text("Same-name files in ~/.claude go to Trash first. Unsaved settings edits are discarded.")
         }
         .formStyle(.grouped)
         .navigationTitle("General")
         .modifier(SettingsToolbar())
+    }
+
+    @State private var importURL: URL?
+    @State private var confirmImport = false
+
+    /// Standard Save panel, default name "<name> <date>.zip".
+    private func save(_ name: String, _ action: (URL) -> Void) {
+        let p = NSSavePanel()
+        p.allowedContentTypes = [.zip]
+        p.nameFieldStringValue = "\(name) \(Date().formatted(.iso8601.year().month().day())).zip"
+        if p.runModal() == .OK, let u = p.url { action(u) }
+    }
+
+    private func pickImport() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [.zip]
+        if p.runModal() == .OK, let u = p.url { importURL = u; confirmImport = true }
     }
 
     private func picker(_ title: String, _ value: Binding<String>, _ options: [String]) -> some View {

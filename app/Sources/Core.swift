@@ -218,6 +218,210 @@ enum Core {
     }
 }
 
+// MARK: - export & import
+extension Core {
+    /// What travels to another Mac: general behavior. Not chats, memories, login, plugin caches.
+    static let portable = ["settings.json", "CLAUDE.md", "keybindings.json", "skills", "agents", "commands", "output-styles"]
+    /// Holds the old Mac's home path, so paths in settings.json can be fixed on the new Mac (user names differ).
+    static let homeMarker = "home-path.txt"
+
+    private static func ditto(_ args: [String]) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")  // built-in macOS zip tool
+        p.arguments = args
+        let err = Pipe()
+        p.standardError = err
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else {
+            throw Failure("ditto: " + String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
+    }
+
+    private static func tempDir() throws -> URL {
+        let d = fm.temporaryDirectory.appendingPathComponent("claudes-spot-\(UUID().uuidString)")
+        try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    private static func isDir(_ u: URL) -> Bool {
+        var d: ObjCBool = false
+        return fm.fileExists(atPath: u.path, isDirectory: &d) && d.boolValue
+    }
+
+    /// Children worth copying: no hidden files; in skills/ no app links (/memorize, /handoff) and no claude.ai sync.
+    private static func children(_ dir: URL, _ name: String = "") -> [URL] {
+        ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []).filter {
+            let n = $0.lastPathComponent
+            return !n.hasPrefix(".") && !(name == "skills" && (skills.contains(n) || n == "synced"))
+        }
+    }
+
+    /// Build a folder in temp, let `fill` put files in it, zip it. Returns how many items went in.
+    private static func zipFolder(_ name: String, to zip: URL, extra: (URL) throws -> Void = { _ in },
+                                  fill: (URL) throws -> Int) throws -> Int {
+        let tmp = try tempDir()
+        defer { try? fm.removeItem(at: tmp) }
+        let out = tmp.appendingPathComponent(name)
+        try fm.createDirectory(at: out, withIntermediateDirectories: true)
+        let n = try fill(out)
+        guard n > 0 else { throw Failure("Nothing to export.") }
+        try extra(out)
+        if fm.fileExists(atPath: zip.path) { try fm.trashItem(at: zip, resultingItemURL: nil) }  // Save panel already asked
+        try ditto(["-c", "-k", "--norsrc", "--noextattr", "--keepParent", out.path, zip.path])
+        return n
+    }
+
+    private static func copy(_ s: URL, _ d: URL) throws {
+        try fm.createDirectory(at: d.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: s.resolvingSymlinksInPath(), to: d)  // links → real files
+    }
+
+    // MARK: settings bundle
+    /// Zip the portable parts of ~/.claude. Returns what was included.
+    static func exportBundle(to zip: URL) throws -> [String] {
+        var included: [String] = []
+        _ = try zipFolder("claude", to: zip, extra: { out in
+            try home.path.write(to: out.appendingPathComponent(homeMarker), atomically: true, encoding: .utf8)
+        }) { out in
+            for name in portable {
+                let src = claude.appendingPathComponent(name)
+                guard fm.fileExists(atPath: src.path) else { continue }
+                let dst = out.appendingPathComponent(name)
+                if isDir(src) {
+                    try fm.createDirectory(at: dst, withIntermediateDirectories: true)
+                    for c in children(src, name) { try copy(c, dst.appendingPathComponent(c.lastPathComponent)) }
+                } else {
+                    try copy(src, dst)
+                }
+                included.append(name)
+            }
+            return included.count
+        }
+        return included
+    }
+
+    /// Unzip a bundle into ~/.claude. Same-name files → Trash first; everything else stays. Returns what was imported.
+    static func importBundle(from zip: URL) throws -> [String] {
+        let tmp = try tempDir()
+        defer { try? fm.removeItem(at: tmp) }
+        try ditto(["-x", "-k", "--noqtn", zip.path, tmp.path])  // --noqtn: no "downloaded file" quarantine on skill scripts
+        let src = tmp.appendingPathComponent("claude")
+        guard let oldHome = try? String(contentsOf: src.appendingPathComponent(homeMarker), encoding: .utf8) else {
+            throw Failure("Not a Claude's spot settings bundle.")
+        }
+        // Check settings.json first: a broken file stops the import before anything changes.
+        var settingsText: String?
+        if let t = try? String(contentsOf: src.appendingPathComponent("settings.json"), encoding: .utf8) {
+            let old = oldHome.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fixed = old.isEmpty ? t : t.replacingOccurrences(of: old, with: home.path)
+            _ = try parse(fixed)
+            settingsText = fixed
+        }
+        try fm.createDirectory(at: claude, withIntermediateDirectories: true)
+        try backupSettings()
+        var done: [String] = []
+        for name in portable {
+            let s = src.appendingPathComponent(name)
+            guard fm.fileExists(atPath: s.path) else { continue }
+            let d = claude.appendingPathComponent(name)
+            if isDir(s) {  // merge: only same-name items are replaced
+                try fm.createDirectory(at: d, withIntermediateDirectories: true)
+                for c in children(s, name) { try put(c, d.appendingPathComponent(c.lastPathComponent)) }
+            } else if name == "settings.json", let t = settingsText {
+                try moveAside(d)
+                try t.write(to: d, atomically: true, encoding: .utf8)
+            } else {
+                try put(s, d)
+            }
+            done.append(name)
+        }
+        try backupSettings()
+        installSkills()
+        return done
+    }
+
+    /// Existing file or link inside ~/.claude → Trash (recoverable).
+    private static func moveAside(_ u: URL) throws {
+        guard u.standardizedFileURL.path.hasPrefix(claude.path + "/") else { throw Failure("Outside ~/.claude — refused.") }
+        if fm.fileExists(atPath: u.path) || (try? fm.destinationOfSymbolicLink(atPath: u.path)) != nil {
+            try fm.trashItem(at: u, resultingItemURL: nil)
+        }
+    }
+
+    private static func put(_ s: URL, _ d: URL) throws {
+        try moveAside(d)
+        try fm.copyItem(at: s, to: d)
+    }
+
+    // MARK: memories + handoffs → zip, one folder per project
+    /// Real project folder for each ~/.claude/projects/<folder>. From ~/.claude.json, else from a chat's "cwd".
+    /// Why: the folder name ("-Users-me-Desktop-My-App") can't be turned back into a path (/, space, ' all became -).
+    static func projectPaths() -> [String: URL] {
+        func encode(_ p: String) -> String { p.replacingOccurrences(of: "[^A-Za-z0-9]", with: "-", options: .regularExpression) }
+        var out: [String: URL] = [:]
+        if let data = fm.contents(atPath: home.appendingPathComponent(".claude.json").path),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for p in ((obj["projects"] as? [String: Any]) ?? [:]).keys { out[encode(p)] = URL(fileURLWithPath: p) }
+        }
+        for d in children(projects) where out[d.lastPathComponent] == nil {
+            if let cwd = children(d).lazy.filter({ $0.pathExtension == "jsonl" }).compactMap(Library.projectFolder).first,
+               encode(cwd) == d.lastPathComponent {
+                out[d.lastPathComponent] = URL(fileURLWithPath: cwd)
+            }
+        }
+        return out
+    }
+
+    /// One readable, unique folder name per project: real folder name if known ("Claude's spot"), else decoded guess.
+    private static func projectFolders() -> [(dir: URL, name: String, real: URL?)] {
+        let paths = projectPaths()
+        var used = Set<String>()
+        return children(projects).sorted { $0.lastPathComponent < $1.lastPathComponent }.map { d in
+            let real = paths[d.lastPathComponent]
+            let base = real?.lastPathComponent ?? projectName(d.lastPathComponent)
+            var name = base, i = 2
+            while used.contains(name.lowercased()) { name = "\(base) \(i)"; i += 1 }
+            used.insert(name.lowercased())
+            return (d, name, real)
+        }
+    }
+
+    /// Every .md in projects/*/memory (incl. backup/), keeping sub-folders.
+    static func exportMemories(to zip: URL) throws -> Int {
+        try zipFolder("Claude memories", to: zip) { out in
+            var n = 0
+            for p in projectFolders() {
+                let mem = p.dir.appendingPathComponent("memory")
+                guard let en = fm.enumerator(at: mem, includingPropertiesForKeys: nil) else { continue }
+                for case let u as URL in en where u.pathExtension == "md" {
+                    try copy(u, out.appendingPathComponent(p.name).appendingPathComponent(String(u.path.dropFirst(mem.path.count + 1))))
+                    n += 1
+                }
+            }
+            return n
+        }
+    }
+
+    /// HANDOFF.md + HANDOFF-APPENDIX-*.md from each project folder (read only), old versions from memory/backup/ → backup/.
+    static func exportHandoffs(to zip: URL) throws -> Int {
+        try zipFolder("Claude handoffs", to: zip) { out in
+            var n = 0
+            let isHandoff: (URL) -> Bool = { $0.pathExtension == "md" && $0.lastPathComponent.hasPrefix("HANDOFF") }
+            for p in projectFolders() {
+                let dst = out.appendingPathComponent(p.name)
+                if let real = p.real {
+                    for u in children(real) where isHandoff(u) { try copy(u, dst.appendingPathComponent(u.lastPathComponent)); n += 1 }
+                }
+                for u in children(p.dir.appendingPathComponent("memory/backup")) where isHandoff(u) {
+                    try copy(u, dst.appendingPathComponent("backup/" + u.lastPathComponent)); n += 1
+                }
+            }
+            return n
+        }
+    }
+}
+
 // MARK: - skills (read-only)
 extension Core {
     struct Skill: Identifiable, Hashable {

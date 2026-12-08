@@ -13,3 +13,8 @@ backup/
 claude-permissions.md
 # built apps: ship them as release assets, not source
 *.app/
+
+# personal notes
+GitHub-cheatsheet.md
+# build caches (contain local paths)
+.build/
