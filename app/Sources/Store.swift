@@ -15,8 +15,8 @@ enum Pane: String, CaseIterable, Identifiable {
     }
 }
 
-/// What the Library shows: everything, one of the user's tags, one automatic group, or the word list.
-enum LibScope: Hashable { case all, tag(String), group(String), words }
+/// What the Library shows: everything, one of the user's tags, one automatic group, one memory type, or the word list.
+enum LibScope: Hashable { case all, tag(String), group(String), type(String), words }
 
 enum Item: Hashable { case file(URL), pane(Pane), skills(String), library(LibScope) }
 
@@ -45,10 +45,13 @@ enum Item: Hashable { case file(URL), pane(Pane), skills(String), library(LibSco
     }
 
     init() {
-        Core.installSkills()            // /memorize + /handoff available in every project
         _ = try? Core.backupSettings()  // settings changed elsewhere (e.g. /config) → new backup
         reload()
-        Task { await buildLibrary { Library.load() } }
+        // Saved index from an older app version lacks memory types → scan once.
+        Task { await buildLibrary { [chats = includeChats] in
+            let i = Library.load()
+            return i.version == Library.version || i.docs.isEmpty ? i : try Library.scan(includeChats: chats)
+        } }
     }
 
     /// Scan files (or just reload the saved index) off the main thread, then recompute weights, tags, groups.
@@ -80,8 +83,16 @@ enum Item: Hashable { case file(URL), pane(Pane), skills(String), library(LibSco
     func reload() {
         projects = Core.listMemories()
         loadSettings()
+        reloadSkills()
+    }
+
+    /// Only the skill list: safe to run on every app activation (keeps unsaved settings edits).
+    func reloadSkills() {
         skills = Core.listSkills(enabledPlugins: S["enabledPlugins"] as? [String: Any] ?? [:])
     }
+
+    /// Personal, synced or plugin skill with this name is installed.
+    func isSkillInstalled(_ name: String) -> Bool { skills.contains { $0.name == name } }
 
     /// Personal first, then synced, then plugins.
     var skillSources: [String] {
@@ -118,7 +129,7 @@ enum Item: Hashable { case file(URL), pane(Pane), skills(String), library(LibSco
     }
 
     func file(_ u: URL) -> Core.MemFile? {
-        for p in projects { if let f = (p.files + p.backups).first(where: { $0.url == u }) { return f } }
+        for p in projects { if let f = (p.files + p.backups + p.handoffs).first(where: { $0.url == u }) { return f } }
         return nil
     }
 
@@ -130,6 +141,8 @@ enum Item: Hashable { case file(URL), pane(Pane), skills(String), library(LibSco
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(files.map { "@" + $0.url.path }.joined(separator: " "), forType: .string)
     }
+
+    func showInFinder(_ urls: [URL]) { NSWorkspace.shared.activateFileViewerSelecting(urls) }
 
     func trash(_ files: [Core.MemFile]) {
         run { for f in files { try Core.trash(f.url) } }

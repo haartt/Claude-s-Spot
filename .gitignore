@@ -6,9 +6,8 @@ Claude's spot.app/
 /HANDOFF*.md
 CLAUDE.md
 backup/
-# only the shipped skills from .claude/
-.claude/*
-!.claude/skills/
+# local only: skill sources are sold on Agensi, not shipped
+.claude/
 # personal: stays on this Mac
 claude-permissions.md
 # built apps: ship them as release assets, not source
@@ -18,3 +17,6 @@ claude-permissions.md
 GitHub-cheatsheet.md
 # build caches (contain local paths)
 .build/
+
+# angesi stuff
+Agensi_skill_form/

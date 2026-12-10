@@ -33,12 +33,14 @@ Everything stays local. The app only works on `~/.claude` (handoff export also r
 - All memories → one `.zip`, one folder per project.
 - All handoffs → one `.zip`, one folder per project.
 
-## Skills included
+## Export skills
 
-The app links two skills into `~/.claude/skills/`, so they work in every project:
+Exports work without them; two paid skills create the files worth exporting:
 
-- `/memorize` — saves the lessons of a chat as short memory files, plus a `MEMORY.md` index. `/memorize append` writes a quick dated appendix.
-- `/handoff` — writes `HANDOFF.md` in the project folder: a detailed overview of the project's current state, to start a new chat with full context. `/handoff append` writes a short dated appendix.
+- [`/memorize`](https://agensi.io/r/ITSHAARTT?to=/skills/memorize-save-what-claude-learned-to-project-memory): saves a chat's lessons as short memory files.
+- [`/handoff`](https://agensi.io/r/ITSHAARTT?to=/skills/handoff-full-project-overview-for-a-new-chat): writes `HANDOFF.md`, a full overview of the project's state for a new chat.
+
+Install: unzip into `~/.claude/skills/`. The app notices them when you switch back to it.
 
 ## Install
 
@@ -50,15 +52,14 @@ cd Claude-s-Spot
 app/build.sh
 ```
 
-Then open `app/Claude's spot 2.2.app`. The folder is portable: move it anywhere, and the app re-links its skills at launch.
+Then open `app/Claude's spot 2.2.app`. The folder is portable: move it anywhere.
 
 ## Files
 
 | Path | What |
 |---|---|
-| `app/Sources/` | Swift source: `Core.swift` (file logic), `Store.swift` (state), `Views.swift` (UI), `Library*.swift` (search + tags) |
+| `app/Sources/` | Swift source: `Core.swift` (file logic), `Store.swift` (state), `Views.swift` (UI), `Library*.swift` (search + tags), `Agensi.swift` (paid skill names + links) |
 | `app/build.sh` | build script |
 | `app/AppIcon.svg` | icon drawing (`AppIcon.icns` is made from it) |
-| `.claude/skills/` | the `/memorize` and `/handoff` skills |
 | `permission-rules.md` | permission rule reference + the suggestion list used by the app |
 | `tags.md` | your Library tags, one per line: `name: keyword, keyword` |

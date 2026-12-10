@@ -22,6 +22,8 @@ struct LibraryPane: View {
         case .group(let n):
             let g = m.groups.first { $0.name == n }
             return (g?.docs ?? [], (g?.terms ?? []).map { [$0] }, n, g)
+        case .type(let t):
+            return (m.types[t] ?? [], [], t.capitalized, nil)
         default: return (nil, [], "All Texts", nil)
         }
     }
@@ -167,7 +169,7 @@ struct HitRow: View {
                 }
                 Text(highlight(s.text, stems)).font(.callout).lineLimit(hit.sentence == nil ? 2 : 4)
             }
-            Text("\(d.project) · \(d.kind.rawValue) · \(d.words) words · \(d.modified.formatted(date: .abbreviated, time: .omitted))")
+            Text("\(d.project) · \(d.kind.rawValue)\(d.type.map { " · " + $0 } ?? "") · \(d.words) words · \(d.modified.formatted(date: .abbreviated, time: .omitted))")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(.vertical, 2)
@@ -222,6 +224,7 @@ struct DocInspector: View {
             Section {
                 LabeledContent("Project", value: d.project)
                 LabeledContent("Type", value: d.kind.rawValue)
+                if let t = d.type { LabeledContent("Memory type", value: t) }
                 LabeledContent("Words", value: "\(d.words)")
                 HStack {
                     if d.kind == .memory {
@@ -230,6 +233,7 @@ struct DocInspector: View {
                         Button("Open") { NSWorkspace.shared.open(d.url) }
                     }
                     Button("Copy Path") { copyPath(d) }
+                    Button("Show in Finder") { store.showInFinder([d.url]) }
                 }
             } header: { Text(d.title).lineLimit(2) } footer: { Text(Core.tilde(d.url)).lineLimit(3).textSelection(.enabled) }
 

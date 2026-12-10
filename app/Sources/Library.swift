@@ -9,6 +9,10 @@ import NaturalLanguage
 enum Library {
     static let indexURL = Core.claude.appendingPathComponent("library-index.json")
     static let tagsURL = Core.spot.appendingPathComponent("tags.md")
+    /// Bump when Doc gains fields: an older saved index is then re-read in full.
+    static let version = 2
+    /// Memory types of Claude Code, in sidebar order.
+    static let memoryTypes = ["user", "feedback", "project", "reference"]
 
     // MARK: stored index (what a scan reads from disk)
     enum Kind: String, Codable, Sendable { case memory = "Memory", handoff = "Handoff", chat = "Chat" }
@@ -28,6 +32,8 @@ enum Library {
         let modified: Date
         let sections: [String]    // headings ("" = text before the first heading)
         let sentences: [Sentence]
+        var type: String? = nil   // memory type from frontmatter
+        var tags: [String]? = nil // tags from frontmatter
         var id: String { path }
         var url: URL { URL(fileURLWithPath: path) }
         var words: Int { sentences.reduce(0) { $0 + $1.terms.values.reduce(0, +) } }
@@ -37,6 +43,7 @@ enum Library {
         var docs: [Doc] = []
         var projectPaths: [String: String] = [:]  // ~/.claude/projects folder → real project folder (kept when chats die)
         var lastScan: Date?
+        var version: Int?
     }
 
     static func load() -> Index {
@@ -55,6 +62,8 @@ enum Library {
     /// Incremental: files with unchanged modification date keep their old entry.
     static func scan(includeChats: Bool) throws -> Index {
         var idx = load()
+        if idx.version != version { idx.docs = [] }  // old format → read every file again
+        idx.version = version
         let old = Dictionary(idx.docs.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
         var found: [(url: URL, kind: Kind, project: String, backup: Bool)] = []
 
@@ -137,6 +146,7 @@ enum Library {
     // MARK: split + normalize
     /// file → sections (# headings) → paragraphs (blank lines, list items) → sentences.
     static func parse(_ text: String, path: String, kind: Kind, project: String, title: String, modified: Date) -> Doc {
+        let meta = Core.frontmatter(text)
         var body = text
         if body.hasPrefix("---\n"), let end = body.range(of: "\n---", range: body.index(body.startIndex, offsetBy: 4)..<body.endIndex) {
             body = String(body[end.upperBound...])  // drop frontmatter
@@ -172,7 +182,8 @@ enum Library {
                 return true
             }
         }
-        return Doc(path: path, kind: kind, project: project, title: title, modified: modified, sections: sections, sentences: sentences)
+        return Doc(path: path, kind: kind, project: project, title: title, modified: modified, sections: sections, sentences: sentences,
+                   type: meta.type.isEmpty ? nil : meta.type, tags: meta.tags.isEmpty ? nil : meta.tags)
     }
 
     /// Strip markdown marks so extracts read as plain sentences.
@@ -264,7 +275,7 @@ extension Library {
     typealias Vec = [String: Double]
 
     struct Group: Identifiable, Sendable { let name: String; let terms: [String]; let docs: [Int]; var id: String { name } }
-    struct Tag: Identifiable, Sendable { let def: TagDef; let terms: Set<String>; let docs: [Int: Double]; var id: String { def.name } }
+    struct Tag: Identifiable, Sendable { let def: TagDef; let terms: Set<String>; var docs: [Int: Double]; var id: String { def.name } }
     struct Word: Identifiable, Sendable { let term: String; let count: Int; let files: Int; var id: String { term } }
 
     struct Model: Sendable {
@@ -274,6 +285,7 @@ extension Library {
         var tags: [Tag] = []
         var groups: [Group] = []
         var words: [Word] = []
+        var types: [String: [Int]] = [:]   // memory type → files
 
         init() {}
 
@@ -305,6 +317,16 @@ extension Library {
                 }
                 return Tag(def: def, terms: ts, docs: docs)
             }
+            // `tags:` in a file's frontmatter: joins the tags.md tag of that name, or makes a new tag.
+            var byName = Dictionary(tags.indices.map { (tags[$0].def.name.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+            for (di, d) in i.docs.enumerated() {
+                for n in d.tags ?? [] {
+                    if let ti = byName[n.lowercased()] { tags[ti].docs[di, default: 0] += 10; continue }
+                    byName[n.lowercased()] = tags.count
+                    tags.append(Tag(def: TagDef(name: n, keywords: []), terms: [], docs: [di: 10]))
+                }
+            }
+            for (di, d) in i.docs.enumerated() { if let t = d.type { types[t, default: []].append(di) } }
             groups = cluster()
         }
 

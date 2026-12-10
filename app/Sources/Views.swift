@@ -14,6 +14,10 @@ struct ClaudesSpotApp: App {
                 .alert("Error", isPresented: Binding(get: { store.errorText != nil }, set: { if !$0 { store.errorText = nil } })) {
                     Button("OK") {}
                 } message: { Text(store.errorText ?? "") }
+                // Skill installed while the app was open → links update without restart.
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    store.reloadSkills()
+                }
         }
         .commands {
             CommandGroup(after: .toolbar) {
@@ -35,16 +39,31 @@ struct ContentView: View {
                     ForEach(store.projects) { p in
                         DisclosureGroup(isExpanded: store.isOpen(p.id)) {
                             ForEach(p.files) { FileRow(file: $0) }
+                            if !p.handoffs.isEmpty {
+                                DisclosureGroup(isExpanded: store.isOpen(p.id + "/handoff")) {
+                                    ForEach(p.handoffs) { FileRow(file: $0) }
+                                } label: {
+                                    Label("Handoffs", systemImage: "arrow.right.doc.on.clipboard").badge(p.handoffs.count)
+                                        .help("HANDOFF files in the project folder. Read-only here.")
+                                        .contextMenu { if let r = p.real { Button("Show in Finder") { store.showInFinder([r]) } } }
+                                }
+                            }
                             if !p.backups.isEmpty {
                                 DisclosureGroup(isExpanded: store.isOpen(p.id + "/backup")) {
                                     ForEach(p.backups) { FileRow(file: $0) }
                                 } label: {
                                     Label("Backup", systemImage: "clock.arrow.circlepath").badge(p.backups.count)
+                                        .contextMenu { Button("Show in Finder") { store.showInFinder([p.memory.appendingPathComponent("backup")]) } }
                                 }
                             }
                         } label: {
                             Label(p.name, systemImage: "folder").badge(p.files.count)
                                 .help(Core.tilde(Core.projects.appendingPathComponent(p.folder)))
+                                .contextMenu {
+                                    Button("Show Memory Folder in Finder") { store.showInFinder([p.memory]) }
+                                        .disabled(!Core.fm.fileExists(atPath: p.memory.path))
+                                    if let r = p.real { Button("Show Project Folder in Finder") { store.showInFinder([r]) } }
+                                }
                         }
                     }
                 }
@@ -64,6 +83,16 @@ struct ContentView: View {
                                 Label(g.name, systemImage: "sparkles").badge(g.docs.count).tag(Item.library(.group(g.name)))
                             }
                         } label: { Label("Suggested", systemImage: "wand.and.stars") }
+                    }
+                    let types = Library.memoryTypes.filter { store.library.types[$0] != nil }
+                        + store.library.types.keys.filter { !Library.memoryTypes.contains($0) }.sorted()
+                    if !types.isEmpty {
+                        DisclosureGroup {
+                            ForEach(types, id: \.self) { t in
+                                Label(t.capitalized, systemImage: typeIcon(t)).badge(store.library.types[t]?.count ?? 0)
+                                    .tag(Item.library(.type(t)))
+                            }
+                        } label: { Label("Memory Types", systemImage: "square.stack.3d.up") }
                     }
                 }
                 Section("Skills") {
@@ -108,10 +137,33 @@ struct ContentView: View {
 }
 
 struct FileRow: View {
+    @Environment(Store.self) private var store
     let file: Core.MemFile
     var body: some View {
-        Label(file.name, systemImage: file.name == "MEMORY.md" ? "list.bullet.rectangle" : "doc.text")
-            .tag(Item.file(file.url))
+        Label {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(file.name)
+                if !file.description.isEmpty { Text(file.description).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            }
+        } icon: {
+            Image(systemName: file.isHandoff ? "arrow.right.doc.on.clipboard" : file.name == "MEMORY.md" ? "list.bullet.rectangle" : "doc.text")
+        }
+        .help(file.description)
+        .tag(Item.file(file.url))
+        .contextMenu {
+            Button("Copy Path") { store.copyPaths([file]) }
+            Button("Show in Finder") { store.showInFinder([file.url]) }
+        }
+    }
+}
+
+func typeIcon(_ t: String) -> String {
+    switch t {
+    case "user": "person"
+    case "feedback": "bubble.left"
+    case "project": "hammer"
+    case "reference": "link"
+    default: "doc.text"
     }
 }
 
@@ -122,31 +174,59 @@ struct MemoryEditor: View {
     @State private var text = ""
     @State private var original = ""
     @State private var confirmTrash = false
+    @State private var loadedDate: Date?   // file date when read: differs at Save → changed on disk meanwhile
+    @State private var conflict = false
 
     var body: some View {
-        TextEditor(text: $text)
-            .font(.body.monospaced())
-            .padding(8)
-            .navigationTitle(file.name)
-            .navigationSubtitle("\(Core.tilde(file.url)) · \(file.modified.formatted(date: .abbreviated, time: .shortened))")
-            .toolbar {
-                ToolbarItemGroup {
-                    Button("Copy Path", systemImage: "doc.on.doc") { store.copyPaths([file]) }
-                        .help("Copy @path — paste in a chat to point Claude to this file")
+        Group {
+            if file.isHandoff {
+                ScrollView {
+                    Text(text).font(.body.monospaced()).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }
+            } else {
+                TextEditor(text: $text).font(.body.monospaced()).padding(8)
+            }
+        }
+        .navigationTitle(file.name)
+        .navigationSubtitle("\(Core.tilde(file.url)) · \(file.modified.formatted(date: .abbreviated, time: .shortened))")
+        .toolbar {
+            ToolbarItemGroup {
+                Button("Copy Path", systemImage: "doc.on.doc") { store.copyPaths([file]) }
+                    .help("Copy @path — paste in a chat to point Claude to this file")
+                Button("Show in Finder", systemImage: "folder") { store.showInFinder([file.url]) }
+                if !file.isHandoff {
                     Button("Move to Trash", systemImage: "trash") { confirmTrash = true }
-                    Button("Save") { store.save(file, text); original = text }
+                    Button("Save") { Core.modified(file.url) == loadedDate ? write() : (conflict = true) }
                         .keyboardShortcut("s")
                         .prominentGlass()
                         .disabled(text == original)
                 }
             }
-            .confirmationDialog("Move \(file.name) to Trash?", isPresented: $confirmTrash) {
-                Button("Move to Trash", role: .destructive) { store.trash([file]) }
-            }
-            .task {
-                original = (try? String(contentsOf: file.url, encoding: .utf8)) ?? ""
-                text = original
-            }
+        }
+        .confirmationDialog("Move \(file.name) to Trash?", isPresented: $confirmTrash) {
+            Button("Move to Trash", role: .destructive) { store.trash([file]) }
+        }
+        .alert("\(file.name) changed on disk", isPresented: $conflict) {
+            Button("Overwrite", role: .destructive) { write() }
+            Button("Reload from Disk") { load() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Another program (maybe Claude) wrote to it after you opened it. Overwrite loses those changes; Reload loses yours.")
+        }
+        .task { load() }
+    }
+
+    private func load() {
+        original = (try? String(contentsOf: file.url, encoding: .utf8)) ?? ""
+        text = original
+        loadedDate = Core.modified(file.url)
+    }
+
+    private func write() {
+        store.save(file, text)
+        original = text
+        loadedDate = Core.modified(file.url)
     }
 }
 
@@ -160,7 +240,10 @@ struct MultiSelection: View {
             Label("\(files.count) Files Selected", systemImage: "doc.on.doc")
         } actions: {
             Button("Copy Paths") { store.copyPaths(files) }.glassButton()
+            Button("Show in Finder") { store.showInFinder(files.map(\.url)) }.glassButton()
             Button("Move to Trash…") { confirmTrash = true }.glassButton()
+                .disabled(files.contains(where: \.isHandoff))
+                .help(files.contains(where: \.isHandoff) ? "HANDOFF files are read-only here." : "")
         }
         .confirmationDialog("Move \(files.count) files to Trash?", isPresented: $confirmTrash) {
             Button("Move to Trash", role: .destructive) { store.trash(files) }
@@ -226,30 +309,49 @@ struct GeneralPane: View {
                 }
             }
             Section {
-                LabeledContent("Backups", value: Core.tilde(Core.backups))
+                LabeledContent("Backups") {
+                    HStack {
+                        Text(Core.tilde(Core.backups))
+                        Button("Show in Finder") { store.showInFinder([Core.backups]) }
+                    }
+                }
                 if let b = store.latestBackup { LabeledContent("Latest", value: b) }
             } footer: {
                 Text("Every change is backed up (last \(Core.keepBackups) kept).").foregroundStyle(.secondary)
             }
             Section {
-                LabeledContent("Settings, CLAUDE.md, skills, agents, commands") {
+                LabeledContent {
                     HStack {
                         Button("Export…") { save("Claude settings") { store.exportBundle(to: $0) } }
                         Button("Import…", action: pickImport)
                     }
+                } label: {
+                    Text("Settings, CLAUDE.md, skills, agents, commands")
+                    Text("To move your setup to another Mac. Import replaces same-name files (old ones go to Trash) and keeps the rest.")
                 }
-                LabeledContent("All memories") {
-                    Button("Export…") { save("Claude memories") { store.exportMemories(to: $0) } }
+                LabeledContent {
+                    HStack {
+                        getLink(Agensi.memorize)
+                        Button("Export…") { save("Claude memories") { store.exportMemories(to: $0) } }
+                    }
+                } label: {
+                    Text("All memories")
+                    Text("Claude's own memories plus the files made by /memorize, with their backups.")
                 }
-                LabeledContent("All handoffs") {
-                    Button("Export…") { save("Claude handoffs") { store.exportHandoffs(to: $0) } }
+                LabeledContent {
+                    HStack {
+                        getLink(Agensi.handoff)
+                        Button("Export…") { save("Claude handoffs") { store.exportHandoffs(to: $0) } }
+                    }
+                } label: {
+                    Text("All handoffs")
+                    Text("HANDOFF files from your project folders, made by /handoff, plus their old versions.")
                 }
                 if let n = store.transferNote { Text(n).foregroundStyle(.secondary) }
             } header: {
                 Text("Export & Import")
             } footer: {
-                Text("Each export is one .zip. Memories and handoffs: one folder per project (handoff backups in its backup/ folder). "
-                     + "Settings import replaces same-name files (old ones go to Trash), keeps the rest. Chats and login are never exported.")
+                Text("Each export is one .zip. Memories and handoffs: one folder per project. Chats and login are never exported.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -265,6 +367,13 @@ struct GeneralPane: View {
 
     @State private var importURL: URL?
     @State private var confirmImport = false
+
+    /// "Get /skill" link, only while that skill is not installed.
+    @ViewBuilder private func getLink(_ s: Agensi.PaidSkill) -> some View {
+        if !store.isSkillInstalled(s.name) {
+            Link("Get /\(s.name)", destination: s.url).help("Creates these files. Available on Agensi.")
+        }
+    }
 
     /// Standard Save panel, default name "<name> <date>.zip".
     private func save(_ name: String, _ action: (URL) -> Void) {
@@ -389,6 +498,8 @@ struct RulesPane: View {
         .navigationTitle("Global CLAUDE.md")
         .navigationSubtitle(Core.tilde(Core.globalRules))
         .toolbar {
+            Button("Show in Finder", systemImage: "folder") { store.showInFinder([Core.globalRules]) }
+                .disabled(!Core.fm.fileExists(atPath: Core.globalRules.path))
             Button("Save") {
                 store.run { try Core.saveRules(text) }
                 original = Core.readRules(); text = original
@@ -509,6 +620,7 @@ struct SkillsPane: View {
                 Text(s.description).font(.callout).foregroundStyle(.secondary).lineLimit(2)
             }
             .padding(.vertical, 2)
+            .contextMenu { Button("Show in Finder") { store.showInFinder([s.url]) } }
         }
         .navigationTitle(source)
         .navigationSubtitle("\(items.count) skills")

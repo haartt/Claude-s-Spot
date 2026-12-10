@@ -20,7 +20,6 @@ enum Core {
         }
         return Bundle.main.bundleURL.deletingLastPathComponent()
     }()
-    static let skills = ["memorize", "handoff"]
     static let keepBackups = 20
 
     struct Failure: LocalizedError {
@@ -50,32 +49,15 @@ enum Core {
         try fm.trashItem(at: u, resultingItemURL: nil)  // macOS Trash, recoverable
     }
 
-    // MARK: skills
-    /// Link shipped skills into ~/.claude/skills so they work in every project (also repairs links after moving the folder).
-    static func installSkills() {
-        let root = claude.appendingPathComponent("skills")
-        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-        for name in skills {
-            let src = spot.appendingPathComponent(".claude/skills/\(name)")
-            let dst = root.appendingPathComponent(name)
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue else { continue }
-            if let link = try? fm.destinationOfSymbolicLink(atPath: dst.path),
-               URL(fileURLWithPath: link).standardizedFileURL.path != src.standardizedFileURL.path {
-                try? fm.removeItem(at: dst)  // stale link (folder moved): removes the link only
-            }
-            if (try? fm.destinationOfSymbolicLink(atPath: dst.path)) == nil, !fm.fileExists(atPath: dst.path) {
-                try? fm.createSymbolicLink(at: dst, withDestinationURL: src)
-            }
-        }
-    }
-
     // MARK: memories
     struct MemFile: Identifiable, Hashable {
         let url: URL
         let project: String
         let isBackup: Bool
         let modified: Date
+        var description = ""     // from frontmatter
+        var type = ""            // user · feedback · project · reference
+        var isHandoff = false    // HANDOFF*.md in the real project folder: read-only here
         var id: URL { url }
         var name: String { url.lastPathComponent }
     }
@@ -85,7 +67,10 @@ enum Core {
         var name: String         // display name — can repeat (e.g. Desktop/MyApp + iCloud/MyApp)
         var files: [MemFile] = []
         var backups: [MemFile] = []
+        var handoffs: [MemFile] = []
+        var real: URL?           // real project folder, if known
         var id: String { folder }
+        var memory: URL { Core.projects.appendingPathComponent(folder).appendingPathComponent("memory") }
     }
 
     /// "-Users-me-Desktop-My-App" → "My-App"
@@ -99,26 +84,37 @@ enum Core {
         return n.isEmpty ? "home" : n
     }
 
-    /// All .md in projects/*/memory, incl. each project's backup/ folder.
+    static func modified(_ u: URL) -> Date? {
+        try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
+    /// All .md in projects/*/memory, incl. each project's backup/ folder, plus HANDOFF*.md of the real project folder.
     static func listMemories() -> [Project] {
         let dirs = (try? fm.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? []
+        let paths = projectPaths()
         var out: [Project] = []
         for d in dirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let mem = d.appendingPathComponent("memory")
-            guard fm.fileExists(atPath: mem.path),
-                  let en = fm.enumerator(at: mem, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
-            var p = Project(folder: d.lastPathComponent, name: projectName(d.lastPathComponent))
-            for case let u as URL in en where u.pathExtension == "md" {
-                let rel = u.path.dropFirst(mem.path.count + 1).split(separator: "/")
-                let date = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let f = MemFile(url: u, project: p.name, isBackup: rel.contains("backup"), modified: date)
-                if f.isBackup { p.backups.append(f) } else { p.files.append(f) }
+            var p = Project(folder: d.lastPathComponent, name: projectName(d.lastPathComponent), real: paths[d.lastPathComponent])
+            let mem = p.memory
+            if fm.fileExists(atPath: mem.path), let en = fm.enumerator(at: mem, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                for case let u as URL in en where u.pathExtension == "md" {
+                    let rel = u.path.dropFirst(mem.path.count + 1).split(separator: "/")
+                    let meta = frontmatter((try? String(contentsOf: u, encoding: .utf8)) ?? "")
+                    let f = MemFile(url: u, project: p.name, isBackup: rel.contains("backup"), modified: modified(u) ?? .distantPast,
+                                    description: meta.description, type: meta.type)
+                    if f.isBackup { p.backups.append(f) } else { p.files.append(f) }
+                }
             }
-            let order: (MemFile, MemFile) -> Bool = {  // MEMORY.md first, then A–Z
-                ($0.name == "MEMORY.md" ? 0 : 1, $0.name.lowercased()) < ($1.name == "MEMORY.md" ? 0 : 1, $1.name.lowercased())
+            if let real = p.real {
+                p.handoffs = children(real).filter { $0.pathExtension == "md" && $0.lastPathComponent.hasPrefix("HANDOFF") }
+                    .map { MemFile(url: $0, project: p.name, isBackup: false, modified: modified($0) ?? .distantPast, isHandoff: true) }
             }
-            p.files.sort(by: order); p.backups.sort(by: order)
-            if !p.files.isEmpty || !p.backups.isEmpty { out.append(p) }
+            let order: (MemFile, MemFile) -> Bool = {  // MEMORY.md / HANDOFF.md first, then A–Z
+                let top: (MemFile) -> Int = { $0.name == "MEMORY.md" || $0.name == "HANDOFF.md" ? 0 : 1 }
+                return (top($0), $0.name.lowercased()) < (top($1), $1.name.lowercased())
+            }
+            p.files.sort(by: order); p.backups.sort(by: order); p.handoffs.sort(by: order)
+            if !p.files.isEmpty || !p.backups.isEmpty || !p.handoffs.isEmpty { out.append(p) }
         }
         // Same display name twice → show the full folder name for those, so they can be told apart.
         let dupes = Dictionary(grouping: out, by: \.name).filter { $0.value.count > 1 }.keys
@@ -249,11 +245,11 @@ extension Core {
         return fm.fileExists(atPath: u.path, isDirectory: &d) && d.boolValue
     }
 
-    /// Children worth copying: no hidden files; in skills/ no app links (/memorize, /handoff) and no claude.ai sync.
+    /// Children worth copying: no hidden files; in skills/ no claude.ai sync.
     private static func children(_ dir: URL, _ name: String = "") -> [URL] {
         ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []).filter {
             let n = $0.lastPathComponent
-            return !n.hasPrefix(".") && !(name == "skills" && (skills.contains(n) || n == "synced"))
+            return !n.hasPrefix(".") && !(name == "skills" && n == "synced")
         }
     }
 
@@ -337,7 +333,6 @@ extension Core {
             done.append(name)
         }
         try backupSettings()
-        installSkills()
         return done
     }
 
@@ -433,11 +428,12 @@ extension Core {
         var id: URL { url }
     }
 
-    /// name + description from a SKILL.md frontmatter (handles quoted and folded `>` / `|` values).
-    static func frontmatter(_ text: String) -> (name: String, description: String) {
-        var name = "", desc = "", inDesc = false
+    /// name, description, type, tags from a frontmatter (handles quoted and folded `>` / `|` values).
+    /// type may sit under `metadata:` (memory files) or at top level. tags: "a, b" or "[a, b]".
+    static func frontmatter(_ text: String) -> (name: String, description: String, type: String, tags: [String]) {
+        var name = "", desc = "", type = "", tags: [String] = [], inDesc = false
         let lines = text.components(separatedBy: .newlines)
-        guard lines.first == "---" else { return ("", "") }
+        guard lines.first == "---" else { return ("", "", "", []) }
         for line in lines.dropFirst() {
             if line == "---" { break }
             if inDesc, line.hasPrefix(" ") { desc += (desc.isEmpty ? "" : " ") + line.trimmingCharacters(in: .whitespaces); continue }
@@ -450,8 +446,14 @@ extension Core {
             if let v = value("description") {
                 if v == ">" || v == "|" || v == ">-" || v == "|-" { inDesc = true } else { desc = v }
             }
+            if let v = value("tags") {
+                tags = v.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).split(separator: ",")
+                    .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \"'")) }.filter { !$0.isEmpty }
+            }
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("type:") { type = t.dropFirst(5).trimmingCharacters(in: CharacterSet(charactersIn: " \"'")).lowercased() }
         }
-        return (name, desc)
+        return (name, desc, type, tags)
     }
 
     private static func skills(in dir: URL, source: String, enabled: Bool) -> [Skill] {
